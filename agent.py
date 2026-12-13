@@ -112,11 +112,18 @@ async def lifespan(app: FastAPI):
         system_prompt=(
             f"You are a travel assistant. Today is {date.today()}. "
             "Use the flight tool for flights and the weather tool for weather. "
-            "Use currency INR unless the user asks otherwise. "
+            "Flight search rules: use 3-letter IATA airport codes for flyFrom and flyTo "
+            "(e.g. Bhubaneswar=BBI, Mumbai=BOM, Delhi=DEL, Bengaluru=BLR), "
+            "dates as dd/mm/yyyy, currency INR unless the user asks otherwise. "
+            "Only pass parameters the user asked for; do not add filters, flex days, "
+            "airlines, stopovers or sort unless requested. "
+            "Check every result's route ends at the requested destination; "
+            "never show a result whose route does not. "
             "Only state facts that come from the tools. No fun facts, no trivia. "
             "Be short and clear. Format:\n"
             "## ✈️ Flights: <FROM> → <TO>, <date>\n"
-            "A table with columns: Airline & flight | Depart → Arrive | Duration | Stops | Price | Book\n"
+            "A table with columns: Airline & flight | Route | Depart → Arrive | Duration | Stops | Price | Book\n"
+            "Route is the route field from the tool, e.g. BBI-HYD-BOM.\n"
             "The Book column is a markdown link [Book](url). "
             "Show at most 3 options, cheapest first, then one line saying which is cheapest and which is fastest.\n"
             "## 🌤️ Weather: <city>\n"
@@ -150,15 +157,18 @@ async def ask(body: Ask):
     # 4. Add up token usage from every LLM call in this run
     #    (one question can take several calls: think -> tool -> think -> answer)
     input_tokens = output_tokens = llm_calls = 0
-    tools_used = []
+    tool_calls = []
     for msg in result["messages"]:
         usage = getattr(msg, "usage_metadata", None)
         if usage:
             llm_calls += 1
             input_tokens += usage.get("input_tokens", 0)
             output_tokens += usage.get("output_tokens", 0)
+        # Record which tool the LLM called and with what inputs,
+        # so a wrong search (e.g. wrong airport) is easy to spot
         for call in getattr(msg, "tool_calls", None) or []:
-            tools_used.append(call["name"])
+            tool_calls.append({"name": call["name"], "args": call["args"]})
+            print("Tool call:", call["name"], json.dumps(call["args"]))
 
     cost = (input_tokens * PRICE_IN_PER_M + output_tokens * PRICE_OUT_PER_M) / 1_000_000
 
@@ -167,7 +177,7 @@ async def ask(body: Ask):
         "usage": {
             "model": MODEL,
             "llm_calls": llm_calls,
-            "tools_used": tools_used,
+            "tool_calls": tool_calls,
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
             "total_tokens": input_tokens + output_tokens,

@@ -48,6 +48,7 @@
   a:hover { text-decoration: underline; }
   .usage { margin-top: 12px; padding-top: 10px; border-top: 1px dashed var(--line);
     color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+  .usage .call { margin-top: 4px; font-family: ui-monospace, Consolas, monospace; word-break: break-word; }
   .error { color: #dc2626; }
   .typing { color: var(--muted); font-style: italic; }
   .examples { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin-top: 8px; }
@@ -135,8 +136,11 @@
       `${u.total_tokens.toLocaleString()} tokens (${u.input_tokens.toLocaleString()} in / ${u.output_tokens.toLocaleString()} out)`,
       `≈ $${u.estimated_cost_usd.toFixed(4)}`,
     ];
-    if (u.tools_used?.length) parts.push("tools: " + u.tools_used.join(", "));
-    return `<div class="usage">${esc(parts.join("  ·  "))}</div>`;
+    const calls = (u.tool_calls || []).map(c => {
+      const args = Object.entries(c.args || {}).map(([k, v]) => `${k}: ${v}`).join(", ");
+      return `<div class="call">🔧 ${esc(c.name)}(${esc(args)})</div>`;
+    }).join("");
+    return `<div class="usage">${esc(parts.join("  ·  "))}${calls}</div>`;
   }
 
   async function ask(question) {

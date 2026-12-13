@@ -1,0 +1,9 @@
+services:
+  agent:
+    build: .
+    image: flight-agent
+    ports:
+      - "8010:8000"
+    env_file:
+      - .env
+    restart: unless-stopped

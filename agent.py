@@ -1,8 +1,10 @@
+import asyncio
 import json
 import os
 from contextlib import asynccontextmanager
 from datetime import date
 
+import httpx
 import uvicorn
 from fastapi import FastAPI
 from fastapi.responses import FileResponse
@@ -18,6 +20,25 @@ state = {}
 # On the free tier you pay $0; this shows what the same usage would cost on a paid plan.
 PRICE_IN_PER_M = float(os.getenv("PRICE_IN_PER_M", "0.15"))
 PRICE_OUT_PER_M = float(os.getenv("PRICE_OUT_PER_M", "0.60"))
+
+# Keep-alive: Render's free tier sleeps after 15 min without outside traffic.
+# Render sets RENDER_EXTERNAL_URL automatically, so this only runs on Render
+# (not locally). Set KEEP_ALIVE_MINUTES=0 to turn it off.
+KEEP_ALIVE_URL = os.getenv("RENDER_EXTERNAL_URL")
+KEEP_ALIVE_MINUTES = int(os.getenv("KEEP_ALIVE_MINUTES", "14"))
+
+
+async def keep_alive():
+    """Ping our own public /health URL every few minutes so Render sees traffic."""
+    url = KEEP_ALIVE_URL.rstrip("/") + "/health"
+    async with httpx.AsyncClient(timeout=30) as http:
+        while True:
+            await asyncio.sleep(KEEP_ALIVE_MINUTES * 60)
+            try:
+                r = await http.get(url)
+                print(f"Keep-alive ping {url}: {r.status_code}")
+            except Exception as e:
+                print(f"Keep-alive ping failed: {e}")
 
 # Groq free tier allows ~8,000 tokens per minute, and Kiwi's flight tool is big
 # (47 parameters, ~15 full itineraries per search). We keep only what's useful.
@@ -131,7 +152,17 @@ async def lifespan(app: FastAPI):
             "Skip any section the user didn't ask about."
         ),
     )
+
+    # 3. Start the keep-alive pinger (only on Render)
+    pinger = None
+    if KEEP_ALIVE_URL and KEEP_ALIVE_MINUTES > 0:
+        pinger = asyncio.create_task(keep_alive())
+        print(f"Keep-alive on: pinging {KEEP_ALIVE_URL}/health every {KEEP_ALIVE_MINUTES} min")
+
     yield
+
+    if pinger:
+        pinger.cancel()
 
 
 app = FastAPI(title="Travel Agent", lifespan=lifespan)
@@ -145,6 +176,12 @@ class Ask(BaseModel):
 async def chat_page():
     # Simple chat UI that calls /ask and renders the markdown answer
     return FileResponse(os.path.join(os.path.dirname(__file__), "chat.html"))
+
+
+@app.get("/health")
+async def health():
+    # Cheap check for Render and the keep-alive ping: no LLM call, no tokens used
+    return {"status": "ok", "agent_ready": "agent" in state}
 
 
 @app.post("/ask")

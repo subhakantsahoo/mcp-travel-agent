@@ -1,3 +1,4 @@
+import json
 import os
 from contextlib import asynccontextmanager
 from datetime import date
@@ -6,10 +7,73 @@ import uvicorn
 from fastapi import FastAPI
 from pydantic import BaseModel
 from langchain.agents import create_agent
+from langchain_core.tools import StructuredTool
 from langchain_mcp_adapters.client import MultiServerMCPClient
 
 MODEL = os.getenv("MODEL", "groq:openai/gpt-oss-120b")
 state = {}
+
+# Price in USD per 1 million tokens (Groq list price for gpt-oss-120b).
+# On the free tier you pay $0; this shows what the same usage would cost on a paid plan.
+PRICE_IN_PER_M = float(os.getenv("PRICE_IN_PER_M", "0.15"))
+PRICE_OUT_PER_M = float(os.getenv("PRICE_OUT_PER_M", "0.60"))
+
+# Groq free tier allows ~8,000 tokens per minute, and Kiwi's flight tool is big
+# (47 parameters, ~15 full itineraries per search). We keep only what's useful.
+MAX_FLIGHTS = 5
+KEEP_ARGS = ["flyFrom", "flyTo", "departureDate", "departureDateFlexDays", "returnDate",
+             "returnDateFlexDays", "adults", "children", "infants", "cabinClass",
+             "currency", "max_sector_stopovers", "sort"]
+
+
+def _leg(leg):
+    if not leg:
+        return None
+    return {
+        "depart": leg.get("departureTime"),
+        "arrive": leg.get("arrivalTime"),
+        "stops": leg.get("stops"),
+        "route": "-".join(leg.get("route", [])),
+        "flights": [f'{s.get("carrierName") or s.get("carrier")} {s.get("flightNumber")}'
+                    for s in leg.get("segments", [])],
+    }
+
+
+def compact_flights(result):
+    """Shrink Kiwi's big JSON to the top flights with only the useful fields."""
+    text = result[0]["text"] if isinstance(result, list) and result else str(result)
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return text[:3000]
+    if data.get("error"):
+        return json.dumps({"error": data["error"]})
+    out = {"query": data.get("query"), "currency": data.get("currency"), "flights": []}
+    for it in data.get("itineraries", [])[:MAX_FLIGHTS]:
+        out["flights"].append({
+            "price": it.get("priceFormatted"),
+            "duration_min": (it.get("totalDurationSeconds") or 0) // 60,
+            "outbound": _leg(it.get("outbound")),
+            "return": _leg(it.get("inbound")),
+            "book": it.get("bookingUrl"),
+        })
+    return json.dumps(out, separators=(",", ":"))
+
+
+def slim_flight_tool(tool):
+    """Same Kiwi tool, but with fewer parameters and a smaller result."""
+    schema = tool.args_schema if isinstance(tool.args_schema, dict) else tool.args_schema.model_json_schema()
+    small = {
+        "type": "object",
+        "properties": {k: v for k, v in schema["properties"].items() if k in KEEP_ARGS},
+        "required": [k for k in schema.get("required", []) if k in KEEP_ARGS],
+    }
+
+    async def run(**kwargs):
+        return compact_flights(await tool.ainvoke(kwargs))
+
+    return StructuredTool.from_function(coroutine=run, name=tool.name,
+                                        description=tool.description, args_schema=small)
 
 
 @asynccontextmanager
@@ -31,6 +95,13 @@ async def lifespan(app: FastAPI):
         }
     )
     tools = await client.get_tools()
+
+    # Drop Kiwi's feedback tool and slim down the flight tool
+    tools = [
+        slim_flight_tool(t) if t.name == "search-flight" else t
+        for t in tools
+        if t.name != "feedback-to-devs"
+    ]
     print("Loaded MCP tools:", [t.name for t in tools])
 
     # 2. Build the agent: Groq LLM + tools from both servers
@@ -41,6 +112,7 @@ async def lifespan(app: FastAPI):
             f"You are a travel assistant. Today is {date.today()}. "
             "For flight questions, use the flight search tool and give prices, "
             "times, airline and the booking link. "
+            "Use currency INR unless the user asks otherwise. "
             "For weather questions, use the weather tool."
         ),
     )
@@ -60,7 +132,34 @@ async def ask(body: Ask):
     result = await state["agent"].ainvoke(
         {"messages": [{"role": "user", "content": body.question}]}
     )
-    return {"answer": result["messages"][-1].content}
+
+    # 4. Add up token usage from every LLM call in this run
+    #    (one question can take several calls: think -> tool -> think -> answer)
+    input_tokens = output_tokens = llm_calls = 0
+    tools_used = []
+    for msg in result["messages"]:
+        usage = getattr(msg, "usage_metadata", None)
+        if usage:
+            llm_calls += 1
+            input_tokens += usage.get("input_tokens", 0)
+            output_tokens += usage.get("output_tokens", 0)
+        for call in getattr(msg, "tool_calls", None) or []:
+            tools_used.append(call["name"])
+
+    cost = (input_tokens * PRICE_IN_PER_M + output_tokens * PRICE_OUT_PER_M) / 1_000_000
+
+    return {
+        "answer": result["messages"][-1].content,
+        "usage": {
+            "model": MODEL,
+            "llm_calls": llm_calls,
+            "tools_used": tools_used,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "total_tokens": input_tokens + output_tokens,
+            "estimated_cost_usd": round(cost, 6),
+        },
+    }
 
 
 if __name__ == "__main__":

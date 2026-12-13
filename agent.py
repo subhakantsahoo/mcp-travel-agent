@@ -187,4 +187,5 @@ async def ask(body: Ask):
 
 
 if __name__ == "__main__":
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    # Render (and most hosts) tell the app which port to use via $PORT
+    uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", "8000")))

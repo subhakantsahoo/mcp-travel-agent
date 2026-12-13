@@ -5,6 +5,7 @@ from datetime import date
 
 import uvicorn
 from fastapi import FastAPI
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from langchain.agents import create_agent
 from langchain_core.tools import StructuredTool
@@ -110,10 +111,17 @@ async def lifespan(app: FastAPI):
         tools,
         system_prompt=(
             f"You are a travel assistant. Today is {date.today()}. "
-            "For flight questions, use the flight search tool and give prices, "
-            "times, airline and the booking link. "
+            "Use the flight tool for flights and the weather tool for weather. "
             "Use currency INR unless the user asks otherwise. "
-            "For weather questions, use the weather tool."
+            "Only state facts that come from the tools. No fun facts, no trivia. "
+            "Be short and clear. Format:\n"
+            "## ✈️ Flights: <FROM> → <TO>, <date>\n"
+            "A table with columns: Airline & flight | Depart → Arrive | Duration | Stops | Price | Book\n"
+            "The Book column is a markdown link [Book](url). "
+            "Show at most 3 options, cheapest first, then one line saying which is cheapest and which is fastest.\n"
+            "## 🌤️ Weather: <city>\n"
+            "One line: temperature, feels like, condition, humidity, wind.\n"
+            "Skip any section the user didn't ask about."
         ),
     )
     yield
@@ -124,6 +132,12 @@ app = FastAPI(title="Travel Agent", lifespan=lifespan)
 
 class Ask(BaseModel):
     question: str
+
+
+@app.get("/", include_in_schema=False)
+async def chat_page():
+    # Simple chat UI that calls /ask and renders the markdown answer
+    return FileResponse(os.path.join(os.path.dirname(__file__), "chat.html"))
 
 
 @app.post("/ask")
